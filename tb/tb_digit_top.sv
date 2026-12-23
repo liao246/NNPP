@@ -1,193 +1,284 @@
-// tb/tb_digit_top.sv
-//
-// Lab 4 skeleton. See docs/lab4_verification.md before writing any logic here.
-//
-// Clock/reset generation and reference-vector file reading are filled in.
-// The bit-exact comparison against golden_model.py's dumped reference
-// vectors, and the functional coverage, are left as TODO.
-
 `timescale 1ns/1ps
+
+// Top-level testbench for digit_top.
+//
+// The other testbenches use made-up numbers. This one uses the real trained
+// weights and the 20 real test images, and compares the RTL against the answers
+// written by sw/golden_model.py (data/ref_img0.txt to data/ref_img19.txt).
 
 module tb_digit_top;
 
-    // -----------------------------------------------------------------
-    // Parameters (must match rtl/digit_top.sv and data/meta.json)
-    // -----------------------------------------------------------------
     localparam int N_IN    = 196;
     localparam int HIDDEN  = 64;
     localparam int N_CLASS = 10;
     localparam int NTEST   = 20;
 
-    // -----------------------------------------------------------------
-    // DUT I/O
-    // -----------------------------------------------------------------
+    // Folder that holds the ref_img*.txt files. run_tb.ps1 copies them here.
+    // In the Vivado GUI, change this to the full path of the project's data folder.
+    parameter string REF_DIR = "data";
+
     logic clk;
     logic rst;
     logic start;
     logic [$clog2(NTEST)-1:0] img_idx;
-
     logic busy;
     logic done;
     logic [3:0] pred_digit;
     logic correct;
 
     digit_top #(
-        .N_IN    (N_IN),
-        .HIDDEN  (HIDDEN),
-        .N_CLASS (N_CLASS),
-        .NTEST   (NTEST)
-        // TODO: weight/image/label/bias init file parameters, matching
-        // whatever you decided in Lab 3
+        .N_IN(N_IN),
+        .HIDDEN(HIDDEN),
+        .N_CLASS(N_CLASS),
+        .NTEST(NTEST)
     ) dut (
-        .clk         (clk),
-        .rst         (rst),
-        .start       (start),
-        .img_idx     (img_idx),
-        .busy        (busy),
-        .done        (done),
-        .pred_digit  (pred_digit),
-        .correct     (correct)
+        .clk(clk),
+        .rst(rst),
+        .start(start),
+        .img_idx(img_idx),
+        .busy(busy),
+        .done(done),
+        .pred_digit(pred_digit),
+        .correct(correct)
     );
 
-    // -----------------------------------------------------------------
-    // Clock: 100MHz (10ns period), matching the real board target
-    // -----------------------------------------------------------------
-    initial clk = 0;
+    // 100 MHz clock: 5 ns low, then 5 ns high.
+    initial clk = 1'b0;
     always #5 clk = ~clk;
 
-    // -----------------------------------------------------------------
-    // Waveform dump
-    // -----------------------------------------------------------------
+    // ---------------- expected answers from the Python model -----------------
+    int ref_acc1 [0:NTEST-1][0:HIDDEN-1];     // FC1 sums
+    int ref_a1   [0:NTEST-1][0:HIDDEN-1];     // FC1 sums after requant + ReLU
+    int ref_acc2 [0:NTEST-1][0:N_CLASS-1];    // FC2 scores
+    int ref_pred [0:NTEST-1];                 // predicted digit
+
+    // The testbench's own copy of the true labels.
+    logic [3:0] exp_label [0:NTEST-1];
+
+    // ------------------------------ harness ---------------------------------
+    int errors     = 0;
+    int checks_run = 0;
+
+    task automatic check (
+        input string test_name,
+        input logic signed [31:0] expected,
+        input logic signed [31:0] actual
+    );
+        checks_run++;
+        if (actual !== expected) begin
+            $error("Test failed: %s, expected=%0d, actual=%0d", test_name, expected, actual);
+            errors++;
+        end
+    endtask
+
+    // watchdog -- one image is about 9 us and this testbench runs about 30
+    localparam int TIMEOUT_NS = 1_000_000;
     initial begin
-        $dumpfile("wave_digit_top.vcd");
-        $dumpvars(0, tb_digit_top);
+        #TIMEOUT_NS;
+        $fatal(1, "Testbench timed out after %0d ns", TIMEOUT_NS);
     end
 
-    // -----------------------------------------------------------------
-    // Reference vectors, dumped by sw/golden_model.py (Lab 1, step 8).
-    // Format here assumes one file per image with plain decimal integers,
-    // in the order: acc1[0..63], a1[0..63], acc2[0..9], pred (1 value).
-    // If you chose a different format in golden_model.py, update this
-    // reader to match it -- the two must agree exactly.
-    // -----------------------------------------------------------------
-    logic signed [31:0] ref_acc1  [0:NTEST-1][0:HIDDEN-1];
-    logic signed [7:0]  ref_a1    [0:NTEST-1][0:HIDDEN-1];
-    logic signed [31:0] ref_acc2  [0:NTEST-1][0:N_CLASS-1];
-    logic [3:0]          ref_pred [0:NTEST-1];
+    // ---------------------------- helper tasks -------------------------------
 
-    task automatic load_reference_vectors();
-        integer fd, r, img, i;
-        integer tmp;
-        string  fname;
-        begin
-            for (img = 0; img < NTEST; img++) begin
-                fname = $sformatf("data/ref_img%0d.txt", img);
-                fd = $fopen(fname, "r");
-                if (fd == 0) begin
-                    $display("ERROR: could not open %s -- did you run sw/golden_model.py?", fname);
-                    $fatal(1);
-                end
-
-                for (i = 0; i < HIDDEN; i++) begin
-                    r = $fscanf(fd, "%d\n", tmp);
-                    if (r != 1) $fatal(1, "ERROR reading acc1[%0d] for image %0d", i, img);
-                    ref_acc1[img][i] = tmp;
-                end
-                for (i = 0; i < HIDDEN; i++) begin
-                    r = $fscanf(fd, "%d\n", tmp);
-                    if (r != 1) $fatal(1, "ERROR reading a1[%0d] for image %0d", i, img);
-                    ref_a1[img][i] = tmp;
-                end
-                for (i = 0; i < N_CLASS; i++) begin
-                    r = $fscanf(fd, "%d\n", tmp);
-                    if (r != 1) $fatal(1, "ERROR reading acc2[%0d] for image %0d", i, img);
-                    ref_acc2[img][i] = tmp;
-                end
-                r = $fscanf(fd, "%d\n", tmp);
-                if (r != 1) $fatal(1, "ERROR reading pred for image %0d", img);
-                ref_pred[img] = tmp[3:0];
-
-                $fclose(fd);
-            end
-            $display("Loaded golden reference vectors for %0d images.", NTEST);
-        end
+    // Read one number from an open file. Stop if the file is too short.
+    task automatic read_number (input int fd, output int value);
+        int items_read;
+        items_read = $fscanf(fd, "%d", value);
+        if (items_read != 1) $fatal(1, "A ref_img file ended too early");
     endtask
 
-    // -----------------------------------------------------------------
-    // TODO: covergroup(s) for the 5 target coverpoints from
-    // docs/lab4_verification.md -- weight/activation extremes, shift-
-    // saturation hit/not-hit, ReLU clip/pass, argmax tie-break, all 20
-    // images + start-while-busy. Sample on the appropriate DUT-internal
-    // signals (you may need to add a hierarchical reference into dut's
-    // internals, or expose additional debug ports from digit_top -- your
-    // call, document which you chose).
-    // -----------------------------------------------------------------
-
-    // -----------------------------------------------------------------
-    // Task: run one image through the DUT and wait for done, with a
-    // timeout safety net.
-    // -----------------------------------------------------------------
-    task automatic run_one_image(input int img);
-        int timeout;
-        begin
-            img_idx = img[$clog2(NTEST)-1:0];
-
-            @(negedge clk);
-            start = 1;
-            @(negedge clk);
-            start = 0;
-
-            timeout = 0;
-            while (done !== 1'b1) begin
-                @(posedge clk);
-                timeout++;
-                if (timeout > 100000) $fatal(1, "TIMEOUT img=%0d: done never asserted", img);
-            end
-            @(posedge clk);  // settle
-        end
-    endtask
-
-    // -----------------------------------------------------------------
-    // Main test: for every stored image, run it, then bit-exact compare
-    // acc1/a1/acc2/pred_digit against the golden reference. TODO.
-    // -----------------------------------------------------------------
-    int errors;
-
-    initial begin
-        start   = 0;
-        img_idx = 0;
-        rst     = 1;
-        repeat (5) @(posedge clk);
-        rst = 0;
-        repeat (2) @(posedge clk);
-
-        load_reference_vectors();
-        errors = 0;
-
+    // Each file has one number per line, in this order:
+    // 64 FC1 sums, 64 activations, 10 FC2 scores, 1 prediction.
+    task automatic load_reference_files ();
+        int fd;
+        string file_name;
         for (int img = 0; img < NTEST; img++) begin
-            run_one_image(img);
+            file_name = $sformatf("%s/ref_img%0d.txt", REF_DIR, img);
+            fd = $fopen(file_name, "r");
+            if (fd == 0) $fatal(1, "Could not open %s", file_name);
 
-            // TODO: compare against ref_acc1[img], ref_a1[img],
-            // ref_acc2[img], ref_pred[img]. You'll need a way to observe
-            // internal values from the testbench:
-            // dut.acc_out[i] for FC1, dut.requant_r[i*8 +: 8] for
-            // stored activations, and dut.acc_out2[i] for FC2 scores.
-            //
-            // On any mismatch: increment errors, and $display enough detail
-            // (image index, which value, expected vs. actual) to debug
-            // without immediately reaching for a waveform viewer.
+            for (int i = 0; i < HIDDEN; i++)  read_number(fd, ref_acc1[img][i]);
+            for (int i = 0; i < HIDDEN; i++)  read_number(fd, ref_a1[img][i]);
+            for (int i = 0; i < N_CLASS; i++) read_number(fd, ref_acc2[img][i]);
+            read_number(fd, ref_pred[img]);
 
-            // TODO: also compare pred_digit against ref_pred[img] AND
-            // against `correct`/the true label, as a cross-check.
+            $fclose(fd);
         end
+        $readmemh("labels.hex", exp_label);
+    endtask
 
-        $display("======================================");
-        $display("RESULTS: %0d/%0d images bit-exact, %0d errors", NTEST - errors, NTEST, errors);
-        $display("======================================");
+    // Choose an image and hold start high for exactly one clock cycle.
+    task automatic pulse_start (input int img);
+        @(negedge clk);
+        img_idx = img;
+        start   = 1'b1;
+        @(negedge clk);
+        start   = 1'b0;
+    endtask
 
-        // TODO: report coverage summary ($display or rely on the
-        // simulator's coverage report output, per your toolchain).
+    // Wait for done and count the cycles. The limit means a stuck DUT stops the
+    // test here instead of running forever.
+    //
+    // done stays high until the next start, so only call this after pulse_start.
+    // By then done has already gone low again.
+    task automatic wait_done (output int cycles);
+        cycles = 0;
+        while (done !== 1'b1) begin
+            @(negedge clk);
+            cycles++;
+            if (cycles > 5000) $fatal(1, "wait_done: done never went high");
+        end
+    endtask
 
+    // One complete run: start it, then wait for it to finish.
+    task automatic run_image (input int img, output int cycles);
+        pulse_start(img);
+        wait_done(cycles);
+    endtask
+
+    // Compare every stage of the design against the Python model. The stages are
+    // checked in order, so the FIRST failure shows which stage went wrong.
+    task automatic check_image (input string run_name, input int img);
+        for (int i = 0; i < HIDDEN; i++) begin
+            check($sformatf("%s_img%0d_acc1_%0d", run_name, img, i),
+                  ref_acc1[img][i], dut.acc_out[i]);
+        end
+        for (int i = 0; i < HIDDEN; i++) begin
+            // $signed because a slice of requant_r is unsigned
+            check($sformatf("%s_img%0d_a1_%0d", run_name, img, i),
+                  ref_a1[img][i], $signed(dut.requant_r[i*8 +: 8]));
+        end
+        for (int i = 0; i < N_CLASS; i++) begin
+            check($sformatf("%s_img%0d_acc2_%0d", run_name, img, i),
+                  ref_acc2[img][i], dut.acc_out2[i]);
+        end
+        check($sformatf("%s_img%0d_pred", run_name, img), ref_pred[img], pred_digit);
+        check($sformatf("%s_img%0d_correct", run_name, img),
+              (ref_pred[img] == exp_label[img]), correct);
+    endtask
+
+    // ------------------------------ stimulus ---------------------------------
+    initial begin
+        int cycles;
+        int busy_low_count;
+        int not_held_count;
+
+        rst     = 1'b1;
+        start   = 1'b0;
+        img_idx = 0;
+
+        load_reference_files();
+
+        // Reset is synchronous, so hold it across two rising edges.
+        repeat (2) @(posedge clk);
+        @(negedge clk);
+        rst = 1'b0;
+
+        // ---- Test 1: reset ----
+        check("reset_busy", 0, busy);
+        check("reset_done", 0, done);
+        check("reset_pred", 0, pred_digit);
+        check("reset_correct", 0, correct);
+        $display("Test 1 (reset) finished, errors so far = %0d", errors);
+
+        // ---- Test 2: all 20 images, compared with the Python model ----
+        // There is no reset between images, just like on the board.
+        for (int img = 0; img < NTEST; img++) begin
+            run_image(img, cycles);
+            check_image("golden", img);
+            $display("  image %0d: label=%0d, predicted=%0d, %0d cycles",
+                     img, exp_label[img], pred_digit, cycles);
+        end
+        $display("Test 2 (all images) finished, errors so far = %0d", errors);
+
+        // ---- Test 3: busy and done ----
+        // busy must be high for the whole run. After that, done and the answer
+        // must stay on the outputs until the next start.
+        pulse_start(14);
+        check("done_low_after_start", 0, done);
+        busy_low_count = 0;
+        cycles = 0;
+        while (done !== 1'b1) begin
+            if (busy !== 1'b1) busy_low_count++;
+            @(negedge clk);
+            cycles++;
+            if (cycles > 5000) $fatal(1, "test 3: done never went high");
+        end
+        check("busy_high_whole_run", 0, busy_low_count);
+        check("busy_low_when_done", 0, busy);
+
+        not_held_count = 0;
+        repeat (50) begin
+            @(negedge clk);
+            if (done !== 1'b1 || pred_digit !== ref_pred[14] || correct !== 1'b1) begin
+                not_held_count++;
+            end
+        end
+        check("result_held_after_done", 0, not_held_count);
+        $display("Test 3 (busy and done) finished, errors so far = %0d", errors);
+
+        // ---- Test 4: correct must be able to go low ----
+        // The network gets all 20 stored images right, so correct is 1 in every
+        // other test. Put a wrong label in the ROM to make it 0.
+        dut.label_rom.memory[6] = exp_label[6] + 1;
+        run_image(6, cycles);
+        check("wrong_label_pred", ref_pred[6], pred_digit);
+        check("wrong_label_correct", 0, correct);
+        dut.label_rom.memory[6] = exp_label[6];      // put the real label back
+        $display("Test 4 (wrong label) finished, errors so far = %0d", errors);
+
+        // ---- Test 5: inputs change in the middle of a run ----
+        // Start image 4, then ask for image 17 while busy. Do it once during FC1
+        // and once during FC2. Both requests must be ignored.
+        pulse_start(4);
+        repeat (300) @(negedge clk);     // FC1 is running
+        pulse_start(17);
+        repeat (538) @(negedge clk);     // FC2 is running
+        check("fc2_running_in_test_5", 1, dut.fc2_busy);
+        pulse_start(17);
+        wait_done(cycles);
+        check_image("change_mid_run", 4);
+        $display("Test 5 (inputs mid-run) finished, errors so far = %0d", errors);
+
+        // ---- Test 6: img_idx too large ----
+        // img_idx has 5 bits, so it can go up to 31, but there are only 20
+        // images. Anything above 19 must select image 19.
+        run_image(20, cycles);           // first illegal value
+        check_image("idx_20", 19);
+        run_image(0, cycles);            // a different image in between
+        run_image(31, cycles);           // largest possible value
+        check_image("idx_31", 19);
+        $display("Test 6 (img_idx too large) finished, errors so far = %0d", errors);
+
+        // ---- Test 7: reset in the middle of a run ----
+        // The last run left pred_digit = 9 and correct = 1, so we can see the
+        // reset clear them.
+        pulse_start(8);
+        repeat (840) @(negedge clk);     // FC2 is running
+        check("fc2_running_in_test_7", 1, dut.fc2_busy);
+        rst = 1'b1;
+        @(negedge clk);
+        rst = 1'b0;
+        check("mid_reset_busy", 0, busy);
+        check("mid_reset_done", 0, done);
+        check("mid_reset_pred", 0, pred_digit);
+        check("mid_reset_correct", 0, correct);
+
+        // The next run must work normally.
+        run_image(11, cycles);
+        check_image("after_mid_reset", 11);
+        $display("Test 7 (reset mid-run) finished, errors so far = %0d", errors);
+
+        // ------------------------------ summary ------------------------------
+        $display("");
+        $display("---------------------------------------------");
+        if (errors == 0)
+            $display("PASS: tb_digit_top -- %0d checks, 0 failures", checks_run);
+        else
+            $display("FAIL: tb_digit_top -- %0d checks, %0d failures", checks_run, errors);
+        $display("---------------------------------------------");
+
+        if (errors != 0) $fatal(2, "tb_digit_top: %0d error(s)", errors);
         $finish;
     end
 
